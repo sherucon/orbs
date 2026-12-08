@@ -56,23 +56,18 @@ void main() {
 }
 `;
 
-export const displaceFragment = `#version 300 es
+export const fieldFragment = `#version 300 es
 precision highp float;
 precision highp int;
 
 in vec2 vUv;
-uniform sampler2D uSrc;
-uniform vec2 uRegionPx;
-uniform float uDpr;
-uniform float uOuterCss;
 uniform float uTime;
-uniform float uDispCss;
+uniform float uRegionCss;
 uniform float uSizeCss;
-uniform int uOctaves;
-uniform float uEvolution;
-uniform float uPinning;
 uniform float uOffsetCss;
 uniform float uDirectionRad;
+uniform float uEvolution;
+uniform int uOctaves;
 out vec4 fragColor;
 
 uint hashU(uint x) {
@@ -125,22 +120,43 @@ float fbm3(vec3 p, int octaves, uint seed) {
 }
 
 void main() {
-  vec2 local = (vUv - 0.5) * (uRegionPx.x / uDpr);
+  vec2 local = (vUv - 0.5) * uRegionCss;
   float c = cos(uDirectionRad);
   float s = sin(uDirectionRad);
   float invSize = 1.0 / max(uSizeCss, 2.0);
   vec2 field = local * invSize + (uOffsetCss * invSize) * vec2(c, s);
   float nz = uTime * uEvolution + 19.7;
-
   float f1 = fbm3(vec3(field, nz), uOctaves, 17u);
   float f2 = fbm3(vec3(field + vec2(13.7, -8.1), nz + 4.2), uOctaves, 73u);
-  vec2 disp = vec2(f1 * 2.0 - 1.0, f2 * 2.0 - 1.0);
+  fragColor = vec4(f1, f2, 0.0, 1.0);
+}
+`;
+
+export const displaceFragment = `#version 300 es
+precision highp float;
+
+in vec2 vUv;
+uniform sampler2D uSrc;
+uniform sampler2D uField;
+uniform vec2 uRegionPx;
+uniform float uDpr;
+uniform float uOuterCss;
+uniform float uDispCss;
+uniform float uPinning;
+uniform float uDirectionRad;
+out vec4 fragColor;
+
+void main() {
+  vec4 field = texture(uField, vUv);
+  float c = cos(uDirectionRad);
+  float s = sin(uDirectionRad);
+  vec2 disp = vec2(field.r * 2.0 - 1.0, field.g * 2.0 - 1.0);
   disp = vec2(disp.x * c - disp.y * s, disp.x * s + disp.y * c);
 
+  vec2 local = (vUv - 0.5) * (uRegionPx.x / uDpr);
   float radial = min(1.0, length(local) / max(uOuterCss * 1.15, 1.0));
   float pinned = 1.0 - smoothstep(0.0, 1.0, radial);
-  float factor = 1.0 - (uPinning / 100.0) * pinned;
-  disp *= uDispCss * factor;
+  disp *= uDispCss * (1.0 - (uPinning / 100.0) * pinned);
 
   vec2 sampleUv = vUv + disp * uDpr / uRegionPx;
   if (sampleUv.x < 0.0 || sampleUv.x > 1.0 || sampleUv.y < 0.0 || sampleUv.y > 1.0) {
@@ -166,9 +182,18 @@ void main() {
     fragColor = texture(uSrc, vUv);
     return;
   }
-  vec4 sum = vec4(0.0);
-  for (int i = -radius; i <= radius; i++) {
-    sum += texture(uSrc, vUv + uStep * float(i));
+  // One bilinear fetch covers a pair of adjacent taps, so an even radius
+  // reproduces the same box average with half the texture samples.
+  vec4 sum = texture(uSrc, vUv);
+  if ((radius & 1) == 1) {
+    for (int i = -radius; i <= radius; i++) {
+      sum += texture(uSrc, vUv + uStep * float(i));
+    }
+  } else {
+    for (int i = 0; i < radius / 2; i++) {
+      float o = float(radius) - 0.5 - float(2 * i);
+      sum += 2.0 * (texture(uSrc, vUv + uStep * o) + texture(uSrc, vUv - uStep * o));
+    }
   }
   fragColor = sum / float(radius * 2 + 1);
 }
@@ -227,6 +252,10 @@ void main() {
 
   vec4 surface = combined(regionUv);
 
+  // Soften the last few CSS units of the frame so a cropped gallery card
+  // never shows the edge of the wide glow as a rectangle.
+  float edgeFade = 1.0 - smoothstep(0.80, 1.0, length(regionUv - 0.5) * 2.0);
+
   // Coordinates in CSS pixels. p / the lens center are y-up; the UI's
   // Center Y is a screen offset, so it is flipped here.
   vec2 p = (regionUv - 0.5) * regionCss;
@@ -237,7 +266,7 @@ void main() {
   float d = dist - radius;
 
   if (d > 0.75) {
-    fragColor = surface;
+    fragColor = surface * edgeFade;
     return;
   }
 
@@ -289,6 +318,6 @@ void main() {
 
   vec3 finalRgb = mix(surface.rgb, glass, cov);
   float finalAlpha = mix(surface.a, glassAlpha, cov);
-  fragColor = vec4(clamp(finalRgb, 0.0, 1.0), clamp(finalAlpha, 0.0, 1.0));
+  fragColor = vec4(clamp(finalRgb, 0.0, 1.0), clamp(finalAlpha, 0.0, 1.0)) * edgeFade;
 }
 `;

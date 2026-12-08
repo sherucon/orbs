@@ -3,6 +3,7 @@ import {
   blurFragment,
   compositeFragment,
   displaceFragment,
+  fieldFragment,
   fullscreenVertex,
   glowBrightFragment,
   starFragment,
@@ -11,17 +12,25 @@ import {
 
 const SEED = 17.31;
 const DEG_TO_RAD = Math.PI / 180;
-// The whole effect is authored in this fixed design space. The canvas
-// drawing buffer is fixed too, so page zoom/DPR/viewport changes only scale
-// the finished bundle and never alter its internal optics.
-const BUNDLE_CSS = 640;
-const BUNDLE_PX = 1280;
-const BUNDLE_DPR = BUNDLE_PX / BUNDLE_CSS;
+// Wall-clock epoch so an orb resumes its phase when it scrolls back into view.
+const EPOCH = performance.now();
+
+// One independent orb. Optics stay in the original CSS-unit design space;
+// only the framed region shrinks so a gallery card crops in on the orb. The
+// canvas is fixed at 384px, the effect runs at 192px, and every target is
+// reused each frame.
+const FRAME_CSS = 240;
+const CANVAS_SIZE = 384;
+const WORK_SIZE = 192;
+const WORK_DPR = WORK_SIZE / FRAME_CSS;
+
 const STAR_OUTER = 45;
 const GLOW_RADIUS_FACTOR = 2.0;
 const GLOW_THRESHOLD = 0.10;
 const GLOW_GAIN = 2.6;
+const FIELD_SIZE = 128;
 const LENS_LAYER_FACTOR = 8.0;
+const LENS_SPEC = 0.85;
 
 interface Target {
   fbo: WebGLFramebuffer;
@@ -29,15 +38,14 @@ interface Target {
   size: number;
 }
 
-interface MsaaTarget {
-  fbo: WebGLFramebuffer;
-  rbo: WebGLRenderbuffer;
-  size: number;
-}
-
 interface Program {
   program: WebGLProgram;
   u: Record<string, WebGLUniformLocation | null>;
+}
+
+export interface StarRendererOptions {
+  timeOffset?: number;
+  rotationOffset?: number;
 }
 
 function hash1(n: number): number {
@@ -56,36 +64,50 @@ export class StarRenderer {
   private readonly gl: WebGL2RenderingContext;
   private readonly canvas: HTMLCanvasElement;
   private readonly getParams: () => StarParams;
+  private readonly timeOffset: number;
   private readonly quadVao: WebGLVertexArrayObject;
   private readonly starVao: WebGLVertexArrayObject;
   private readonly starVbo: WebGLBuffer;
   private readonly starData = new Float32Array(1024);
+
   private readonly starProgram: Program;
   private readonly displaceProgram: Program;
+  private readonly fieldProgram: Program;
   private readonly blurProgram: Program;
   private readonly glowProgram: Program;
   private readonly compositeProgram: Program;
-  private readonly msaaSamples: number;
 
   private starTarget: Target | null = null;
   private pingA: Target | null = null;
-  private pingB: Target | null = null;
   private glowCore: Target | null = null;
   private glowTight: Target | null = null;
   private glowWide: Target | null = null;
-  private msaa: MsaaTarget | null = null;
-  private useMsaa = false;
-  private regionSize = 0;
+  private blurA: Target | null = null;
+  private blurB: Target | null = null;
+  private fieldTarget: Target | null = null;
+  private size = 0;
 
   private raf = 0;
   private disposed = false;
-  private readonly startTime = performance.now();
-  private rotation = -0.14;
+  private frameIndex = 0;
+  private readonly startTime = EPOCH;
+  private rotation: number;
   private lastFrameTime = -1;
 
-  constructor(canvas: HTMLCanvasElement, getParams: () => StarParams) {
+  constructor(
+    canvas: HTMLCanvasElement,
+    getParams: () => StarParams,
+    options: StarRendererOptions = {},
+  ) {
     this.canvas = canvas;
     this.getParams = getParams;
+    this.timeOffset = options.timeOffset ?? 0;
+    this.rotation =
+      (options.rotationOffset ?? -0.14) +
+      ((performance.now() - EPOCH) / 1000) * getParams().rotationRate * DEG_TO_RAD;
+
+    canvas.width = CANVAS_SIZE;
+    canvas.height = CANVAS_SIZE;
 
     const gl = canvas.getContext('webgl2', {
       alpha: true,
@@ -97,11 +119,6 @@ export class StarRenderer {
     });
     if (!gl) throw new Error('WebGL2 is required for the GPU star renderer.');
     this.gl = gl;
-
-    this.msaaSamples = Math.min(
-      4,
-      Math.max(1, Number(gl.getParameter(gl.MAX_SAMPLES)) || 1),
-    );
 
     const quadVao = gl.createVertexArray();
     const starVao = gl.createVertexArray();
@@ -129,17 +146,22 @@ export class StarRenderer {
     ]);
     this.displaceProgram = this.createProgram(fullscreenVertex, displaceFragment, [
       'uSrc',
+      'uField',
       'uRegionPx',
       'uDpr',
       'uOuterCss',
-      'uTime',
       'uDispCss',
-      'uSizeCss',
-      'uOctaves',
-      'uEvolution',
       'uPinning',
+      'uDirectionRad',
+    ]);
+    this.fieldProgram = this.createProgram(fullscreenVertex, fieldFragment, [
+      'uTime',
+      'uRegionCss',
+      'uSizeCss',
       'uOffsetCss',
       'uDirectionRad',
+      'uEvolution',
+      'uOctaves',
     ]);
     this.blurProgram = this.createProgram(fullscreenVertex, blurFragment, [
       'uSrc',
@@ -170,6 +192,8 @@ export class StarRenderer {
     gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.CULL_FACE);
     gl.disable(gl.BLEND);
+
+    this.ensureTargets();
   }
 
   start(): void {
@@ -184,13 +208,17 @@ export class StarRenderer {
     const gl = this.gl;
     gl.deleteProgram(this.starProgram.program);
     gl.deleteProgram(this.displaceProgram.program);
+    gl.deleteProgram(this.fieldProgram.program);
     gl.deleteProgram(this.blurProgram.program);
     gl.deleteProgram(this.glowProgram.program);
     gl.deleteProgram(this.compositeProgram.program);
     gl.deleteVertexArray(this.quadVao);
     gl.deleteVertexArray(this.starVao);
     gl.deleteBuffer(this.starVbo);
-    this.disposeRenderTargets();
+    this.disposeTargets();
+    // Free the context slot immediately; a gallery can outlive the browser's
+    // context limit otherwise.
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
   }
 
   private frame = (now: number): void => {
@@ -199,18 +227,38 @@ export class StarRenderer {
     this.raf = requestAnimationFrame(this.frame);
   };
 
-  private render(time: number, params: StarParams): void {
+  private render(rawTime: number, params: StarParams): void {
     const gl = this.gl;
-    const canvas = this.canvas;
-    const dpr = BUNDLE_DPR;
-    const pxW = BUNDLE_PX;
-    const pxH = BUNDLE_PX;
-    const cssW = BUNDLE_CSS;
-    const cssH = BUNDLE_CSS;
-    if (canvas.width !== pxW || canvas.height !== pxH) {
-      canvas.width = pxW;
-      canvas.height = pxH;
+    const time = rawTime + this.timeOffset;
+    this.frameIndex++;
+    this.ensureTargets();
+
+    const star = this.starTarget;
+    const pingA = this.pingA;
+    const glowCore = this.glowCore;
+    const glowTight = this.glowTight;
+    const glowWide = this.glowWide;
+    const blurA = this.blurA;
+    const blurB = this.blurB;
+    const field = this.fieldTarget;
+    if (
+      !star ||
+      !pingA ||
+      !glowCore ||
+      !glowTight ||
+      !glowWide ||
+      !blurA ||
+      !blurB ||
+      !field
+    )
+      return;
+    const size = this.size;
+
+    if (this.lastFrameTime >= 0) {
+      const dt = Math.min(0.1, Math.max(0, rawTime - this.lastFrameTime));
+      this.rotation += dt * params.rotationRate * DEG_TO_RAD;
     }
+    this.lastFrameTime = rawTime;
 
     const outer = STAR_OUTER;
     const wiggleX =
@@ -219,103 +267,74 @@ export class StarRenderer {
     const wiggleY =
       (noise1(time * params.frequency * 1.15 + 8.9) - 0.5) * 0.7 +
       (noise1(time * params.frequency * 2.5 + 31.7) - 0.5) * 0.3;
-    const starOffsetX = wiggleX * 2 * outer * params.amplitude;
-    const starOffsetY = wiggleY * 2 * outer * params.amplitude;
-
-    if (this.lastFrameTime >= 0) {
-      const dt = Math.min(0.1, Math.max(0, time - this.lastFrameTime));
-      this.rotation += dt * params.rotationRate * DEG_TO_RAD;
-    }
-    this.lastFrameTime = time;
-    const angle = this.rotation;
+    const offsetX = wiggleX * 2 * outer * params.amplitude;
+    const offsetY = wiggleY * 2 * outer * params.amplitude;
 
     const dispCss = params.displacement * (params.amount / 100);
-    const blurRadiusCss = (params.blur / 100) * outer * 0.7;
+    const blurRadius = Math.max(
+      0,
+      Math.round((params.blur / 100) * outer * 0.7 * WORK_DPR),
+    );
     const glowRadiusCss = outer * GLOW_RADIUS_FACTOR;
-    this.ensureBundle();
-
-    const star = this.starTarget;
-    const pingA = this.pingA;
-    const pingB = this.pingB;
-    const glowCore = this.glowCore;
-    const glowTight = this.glowTight;
-    const glowWide = this.glowWide;
-    if (!star || !pingA || !pingB || !glowCore || !glowTight || !glowWide) return;
-    const size = this.regionSize;
+    const glowSize = glowCore.size;
+    const glowRadius = Math.min(
+      Math.max(1, Math.round((glowRadiusCss * WORK_DPR * glowSize) / size)),
+      Math.floor(glowSize / 2),
+    );
 
     gl.disable(gl.BLEND);
     gl.clearColor(0, 0, 0, 0);
 
-    if (this.useMsaa && this.msaa) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.msaa.fbo);
-      gl.viewport(0, 0, size, size);
-      gl.clear(gl.COLOR_BUFFER_BIT);
-      this.drawStar(time, outer, angle, dpr, size, starOffsetX, starOffsetY);
-
-      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.msaa.fbo);
-      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, star.fbo);
-      gl.blitFramebuffer(
-        0,
-        0,
-        size,
-        size,
-        0,
-        0,
-        size,
-        size,
-        gl.COLOR_BUFFER_BIT,
-        gl.NEAREST,
-      );
-    } else {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, star.fbo);
-      gl.viewport(0, 0, size, size);
-      gl.clear(gl.COLOR_BUFFER_BIT);
-      this.drawStar(time, outer, angle, dpr, size, starOffsetX, starOffsetY);
-    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, star.fbo);
+    gl.viewport(0, 0, size, size);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    this.drawStar(time, outer, this.rotation, WORK_DPR, size, offsetX, offsetY);
 
     let current: Target = star;
     if (dispCss > 0.01) {
+      const direction = params.direction * DEG_TO_RAD;
+      const octaves = Math.max(1, Math.min(6, Math.round(params.complexity)));
+
+      // One low-resolution noise field per orb, sampled by the warp. It
+      // evolves slowly, so refreshing it every other frame is invisible.
+      if ((this.frameIndex & 1) === 1) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, field.fbo);
+        gl.viewport(0, 0, field.size, field.size);
+        gl.useProgram(this.fieldProgram.program);
+        gl.uniform1f(this.fieldProgram.u.uTime, time);
+        gl.uniform1f(this.fieldProgram.u.uRegionCss, FRAME_CSS);
+        gl.uniform1f(this.fieldProgram.u.uSizeCss, params.size);
+        gl.uniform1f(this.fieldProgram.u.uOffsetCss, params.offset);
+        gl.uniform1f(this.fieldProgram.u.uDirectionRad, direction);
+        gl.uniform1f(this.fieldProgram.u.uEvolution, params.evolution);
+        gl.uniform1i(this.fieldProgram.u.uOctaves, octaves);
+        this.drawFullscreen();
+      }
+
       gl.bindFramebuffer(gl.FRAMEBUFFER, pingA.fbo);
       gl.viewport(0, 0, size, size);
       gl.useProgram(this.displaceProgram.program);
       this.bindTexture(star.tex, 0);
+      this.bindTexture(field.tex, 1);
       gl.uniform1i(this.displaceProgram.u.uSrc, 0);
+      gl.uniform1i(this.displaceProgram.u.uField, 1);
       gl.uniform2f(this.displaceProgram.u.uRegionPx, size, size);
-      gl.uniform1f(this.displaceProgram.u.uDpr, dpr);
+      gl.uniform1f(this.displaceProgram.u.uDpr, WORK_DPR);
       gl.uniform1f(this.displaceProgram.u.uOuterCss, outer);
-      gl.uniform1f(this.displaceProgram.u.uTime, time);
       gl.uniform1f(this.displaceProgram.u.uDispCss, dispCss);
-      gl.uniform1f(this.displaceProgram.u.uSizeCss, params.size);
-      gl.uniform1i(
-        this.displaceProgram.u.uOctaves,
-        Math.max(1, Math.min(6, Math.round(params.complexity))),
-      );
-      gl.uniform1f(this.displaceProgram.u.uEvolution, params.evolution);
       gl.uniform1f(this.displaceProgram.u.uPinning, params.pinning);
-      gl.uniform1f(this.displaceProgram.u.uOffsetCss, params.offset);
-      gl.uniform1f(this.displaceProgram.u.uDirectionRad, params.direction * DEG_TO_RAD);
+      gl.uniform1f(this.displaceProgram.u.uDirectionRad, direction);
       this.drawFullscreen();
       current = pingA;
     }
 
-    const blurRadius = Math.round(blurRadiusCss * dpr);
     if (blurRadius >= 1) {
-      let read = current;
-      let write = read === pingA ? pingB : pingA;
       const radius = Math.min(blurRadius, Math.floor(size / 2));
-      for (let iteration = 0; iteration < 2; iteration++) {
-        this.blurPass(read, write, true, size, radius);
-        [read, write] = [write, read];
-        this.blurPass(read, write, false, size, radius);
-        [read, write] = [write, read];
-      }
-      current = read;
+      this.blurPass(current, blurA, true, size, radius);
+      this.blurPass(blurA, blurB, false, size, radius);
+      current = blurB;
     }
 
-    // Deep Glow: threshold the processed star, then blur it at quarter
-    // resolution into a wide halo. The halo is low frequency, so this is
-    // visually equivalent to a full-resolution blur at a fraction of the cost.
-    const glowSize = glowCore.size;
     gl.bindFramebuffer(gl.FRAMEBUFFER, glowCore.fbo);
     gl.viewport(0, 0, glowSize, glowSize);
     gl.useProgram(this.glowProgram.program);
@@ -325,19 +344,16 @@ export class StarRenderer {
     gl.uniform1f(this.glowProgram.u.uGain, GLOW_GAIN);
     this.drawFullscreen();
 
-    const glowRadius = Math.min(
-      Math.max(1, Math.round((glowRadiusCss * dpr * glowSize) / size)),
-      Math.floor(glowSize / 2),
-    );
     this.blurPass(glowCore, glowTight, true, glowSize, glowRadius);
     this.blurPass(glowTight, glowWide, false, glowSize, glowRadius);
     this.blurPass(glowWide, glowTight, true, glowSize, glowRadius);
     this.blurPass(glowTight, glowWide, false, glowSize, glowRadius);
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.viewport(0, 0, pxW, pxH);
+    gl.viewport(0, 0, CANVAS_SIZE, CANVAS_SIZE);
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.disable(gl.BLEND);
     gl.useProgram(this.compositeProgram.program);
     this.bindTexture(current.tex, 0);
     this.bindTexture(glowCore.tex, 1);
@@ -345,11 +361,13 @@ export class StarRenderer {
     gl.uniform1i(this.compositeProgram.u.uBase, 0);
     gl.uniform1i(this.compositeProgram.u.uGlowCore, 1);
     gl.uniform1i(this.compositeProgram.u.uGlowWide, 2);
-    gl.uniform2f(this.compositeProgram.u.uRegionPx, size, size);
-    gl.uniform2f(this.compositeProgram.u.uCenterCss, cssW * 0.5, cssH * 0.5);
-    gl.uniform1f(this.compositeProgram.u.uDpr, dpr);
-    // The glass is fixed in the bundle; the star is translated inside the
-    // bundle by the positional wiggle before the effects are applied.
+    gl.uniform2f(this.compositeProgram.u.uRegionPx, CANVAS_SIZE, CANVAS_SIZE);
+    gl.uniform2f(
+      this.compositeProgram.u.uCenterCss,
+      FRAME_CSS * 0.5,
+      FRAME_CSS * 0.5,
+    );
+    gl.uniform1f(this.compositeProgram.u.uDpr, CANVAS_SIZE / FRAME_CSS);
     gl.uniform2f(
       this.compositeProgram.u.uLensCenterCss,
       params.lensX,
@@ -359,23 +377,17 @@ export class StarRenderer {
       this.compositeProgram.u.uLensRadiusCss,
       (params.lensSize / 100) * (outer * LENS_LAYER_FACTOR * 0.5),
     );
-    gl.uniform1f(
-      this.compositeProgram.u.uLensBevelCss,
-      params.lensBevel,
-    );
+    gl.uniform1f(this.compositeProgram.u.uLensBevelCss, params.lensBevel);
     gl.uniform1f(
       this.compositeProgram.u.uLensRefractionCss,
       params.lensRefraction,
     );
-    gl.uniform1f(
-      this.compositeProgram.u.uLensFalloff,
-      params.lensFalloff,
-    );
+    gl.uniform1f(this.compositeProgram.u.uLensFalloff, params.lensFalloff);
     gl.uniform1f(
       this.compositeProgram.u.uLensDispersion,
       params.lensDispersion,
     );
-    gl.uniform1f(this.compositeProgram.u.uLensSpec, 0.85);
+    gl.uniform1f(this.compositeProgram.u.uLensSpec, LENS_SPEC);
     this.drawFullscreen();
     gl.bindVertexArray(null);
   }
@@ -484,21 +496,21 @@ export class StarRenderer {
     return index / 2;
   }
 
-  private ensureBundle(): void {
+  private ensureTargets(): void {
     if (this.starTarget) return;
 
-    const size = BUNDLE_PX;
-    this.disposeRenderTargets();
-    this.regionSize = size;
+    const size = WORK_SIZE;
+    this.disposeTargets();
+    this.size = size;
     this.starTarget = this.createTarget(size);
     this.pingA = this.createTarget(size);
-    this.pingB = this.createTarget(size);
-    const glowSize = Math.max(32, Math.ceil(size / 4));
+    const glowSize = Math.max(32, Math.ceil(size / 6));
     this.glowCore = this.createTarget(glowSize);
     this.glowTight = this.createTarget(glowSize);
     this.glowWide = this.createTarget(glowSize);
-    this.msaa = this.msaaSamples >= 2 ? this.createMsaa(size) : null;
-    this.useMsaa = this.msaa !== null;
+    this.blurA = this.createTarget(size);
+    this.blurB = this.createTarget(size);
+    this.fieldTarget = this.createTarget(FIELD_SIZE);
   }
 
   private createTarget(size: number): Target {
@@ -536,45 +548,17 @@ export class StarRenderer {
     return { fbo, tex, size };
   }
 
-  private createMsaa(size: number): MsaaTarget | null {
+  private disposeTargets(): void {
     const gl = this.gl;
-    const rbo = gl.createRenderbuffer();
-    if (!rbo) return null;
-    gl.bindRenderbuffer(gl.RENDERBUFFER, rbo);
-    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, this.msaaSamples, gl.RGBA8, size, size);
-
-    const fbo = gl.createFramebuffer();
-    if (!fbo) {
-      gl.deleteRenderbuffer(rbo);
-      return null;
-    }
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rbo);
-    const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.bindRenderbuffer(gl.RENDERBUFFER, null);
-    if (status !== gl.FRAMEBUFFER_COMPLETE) {
-      gl.deleteFramebuffer(fbo);
-      gl.deleteRenderbuffer(rbo);
-      return null;
-    }
-    return { fbo, rbo, size };
-  }
-
-  private disposeRenderTargets(): void {
-    const gl = this.gl;
-    if (this.msaa) {
-      gl.deleteFramebuffer(this.msaa.fbo);
-      gl.deleteRenderbuffer(this.msaa.rbo);
-      this.msaa = null;
-    }
     for (const target of [
       this.starTarget,
       this.pingA,
-      this.pingB,
       this.glowCore,
       this.glowTight,
       this.glowWide,
+      this.blurA,
+      this.blurB,
+      this.fieldTarget,
     ]) {
       if (!target) continue;
       gl.deleteFramebuffer(target.fbo);
@@ -582,12 +566,13 @@ export class StarRenderer {
     }
     this.starTarget = null;
     this.pingA = null;
-    this.pingB = null;
     this.glowCore = null;
     this.glowTight = null;
     this.glowWide = null;
-    this.regionSize = 0;
-    this.useMsaa = false;
+    this.blurA = null;
+    this.blurB = null;
+    this.fieldTarget = null;
+    this.size = 0;
   }
 
   private createProgram(
